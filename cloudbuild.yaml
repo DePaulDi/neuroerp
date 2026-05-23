@@ -1,0 +1,138 @@
+# =============================================================================
+# cloudbuild.yaml — Cloud Build CI/CD for NeuroAgro ERP
+#
+# Triggers on push to main branch:
+#   1. Clones frappe_docker
+#   2. Builds custom ERPNext + Agriculture image
+#   3. Pushes to Artifact Registry
+#   4. Rolling restart of ERPNext containers on the GCE VM
+#
+# One-time setup:
+#   # Create Artifact Registry repository
+#   gcloud artifacts repositories create erp-images \
+#     --repository-format=docker \
+#     --location=us-central1 \
+#     --project=neuroagro-erp-saas
+#
+#   # Grant Cloud Build SA permission to SSH into GCE VM
+#   PROJECT_NUMBER=$(gcloud projects describe neuroagro-erp-saas --format="value(projectNumber)")
+#   gcloud projects add-iam-policy-binding neuroagro-erp-saas \
+#     --member="serviceAccount:${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com" \
+#     --role="roles/compute.instanceAdmin.v1"
+#   gcloud projects add-iam-policy-binding neuroagro-erp-saas \
+#     --member="serviceAccount:${PROJECT_NUMBER}@cloudbuild.gserviceaccount.com" \
+#     --role="roles/iam.serviceAccountUser"
+#
+#   # Create Cloud Build trigger (manual — connect via Cloud Console)
+#   # Source: GitHub repo, branch: main, config: cloudbuild.yaml
+# =============================================================================
+
+substitutions:
+  _REGION: us-central1
+  _REPO: erp-images
+  _IMAGE_NAME: erpnext-agriculture
+  _FRAPPE_BRANCH: version-15
+  _ERPNEXT_TAG: v15
+  _INSTANCE_NAME: erp-server
+  _ZONE: us-central1-a
+
+steps:
+  # ─── Step 1: Clone frappe_docker build tooling ─────────────────────────────
+  - name: gcr.io/cloud-builders/git
+    id: clone-frappe-docker
+    args:
+      - clone
+      - --depth=1
+      - https://github.com/frappe/frappe_docker.git
+      - frappe_docker
+
+  # ─── Step 2: Copy our apps.json into the build context ─────────────────────
+  - name: ubuntu
+    id: copy-apps-json
+    waitFor: [clone-frappe-docker]
+    args:
+      - bash
+      - -c
+      - cp apps.json frappe_docker/apps.json
+
+  # ─── Step 3: Build custom image via frappe_docker layered Containerfile ─────
+  - name: gcr.io/cloud-builders/docker
+    id: build-image
+    waitFor: [copy-apps-json]
+    args:
+      - build
+      - --no-cache
+      - --build-arg=FRAPPE_PATH=https://github.com/frappe/frappe
+      - --build-arg=FRAPPE_BRANCH=${_FRAPPE_BRANCH}
+      - --secret=id=apps_json,src=frappe_docker/apps.json
+      - --tag=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE_NAME}:${_ERPNEXT_TAG}
+      - --tag=${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE_NAME}:latest
+      - --file=frappe_docker/images/layered/Containerfile
+      - frappe_docker
+    env:
+      - DOCKER_BUILDKIT=1
+
+  # ─── Step 4: Push to Artifact Registry ─────────────────────────────────────
+  - name: gcr.io/cloud-builders/docker
+    id: push-image
+    waitFor: [build-image]
+    args:
+      - push
+      - --all-tags
+      - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE_NAME}
+
+  # ─── Step 5: Rolling deploy to GCE VM ──────────────────────────────────────
+  - name: gcr.io/google.com/cloudsdktool/cloud-sdk
+    id: deploy-to-vm
+    waitFor: [push-image]
+    entrypoint: gcloud
+    args:
+      - compute
+      - ssh
+      - ${_INSTANCE_NAME}
+      - --project=$PROJECT_ID
+      - --zone=${_ZONE}
+      - --command
+      - |
+        set -e
+        GITOPS_DIR=/opt/gitops
+        REPO_DIR=/opt/frappe_docker
+        IMAGE="${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE_NAME}:${_ERPNEXT_TAG}"
+
+        echo "Pulling new image: $IMAGE"
+        docker pull "$IMAGE"
+        docker tag "$IMAGE" neuroagro/erpnext-agriculture:v15
+
+        echo "Updating erpnext-one.yaml with new image..."
+        cd $REPO_DIR && git pull --ff-only
+        docker compose \
+          --project-name erpnext-one \
+          --env-file $GITOPS_DIR/erpnext-one.env \
+          -f compose.yaml \
+          -f overrides/compose.redis.yaml \
+          -f overrides/compose.multi-bench.yaml \
+          -f overrides/compose.multi-bench-ssl.yaml \
+          config > $GITOPS_DIR/erpnext-one.yaml
+
+        echo "Rolling restart of application containers..."
+        docker compose --project-name erpnext-one \
+          -f $GITOPS_DIR/erpnext-one.yaml \
+          up -d --no-deps \
+          backend frontend websocket queue-short queue-long scheduler
+
+        echo "Deploy complete."
+        docker compose --project-name erpnext-one \
+          -f $GITOPS_DIR/erpnext-one.yaml \
+          ps
+
+images:
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE_NAME}:${_ERPNEXT_TAG}
+  - ${_REGION}-docker.pkg.dev/$PROJECT_ID/${_REPO}/${_IMAGE_NAME}:latest
+
+timeout: 3600s   # 1 hour — image build can take 20–45 min
+
+options:
+  machineType: E2_HIGHCPU_8    # Faster builds
+  logging: CLOUD_LOGGING_ONLY
+  env:
+    - DOCKER_BUILDKIT=1
